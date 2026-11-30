@@ -242,6 +242,7 @@ void ServiceDevice::Identify(int id_, uint32_t subCmd )
     _dispatcher->SetRecoveryCallback(_recoveryCallBack);
     _dispatcher->SetThrottleCallback(_throttleCallBack);
     _dispatcher->SetRmapRestoreCallback(_rmapRestoreCallBack);
+    _dispatcher->SetRetiredCallback([this](int) { markRetired(); });
     _dispatcher->StartThreads();
     _readHandlerQueue.Start();
     _writeHandlerQueue.Start();

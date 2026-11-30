@@ -881,10 +881,11 @@ DxrtServiceV2::DxrtServiceV2(
         //     systemd's SIGTERM can interrupt the blocking reboot wait, the ioctl
         //     returns -ERESTARTSYS (-512), and the driver parks the device in
         //     'waiting_user' -> permanent wedge requiring a PCIe/cold reset.
-        // All legitimate recovery paths already complete BEFORE dxrtd restarts:
-        //   - error/DMA-abort path: EventLoop calls TriggerRecovery() then quick_exit;
+        // A device fault retires the device in the running dxrtd (SR-941), and the
+        // device is reset before the operator restarts dxrtd:
+        //   - error path: DeviceDispatcher::RetireDevice issues DXRT_CMD_RECOVERY;
         //   - driver-owned (link_flap/cpu_reset): the kernel finishes recovery and
-        //     emits 'recovery DONE' before the service comes back up.
+        //     emits 'recovery DONE' on its own.
         // Only recover here if a device somehow reached this point still blocked.
         if (device->isBlocked())
         {
@@ -1366,7 +1367,19 @@ int DxrtServiceV2::HandleInferenceRequest(pid_t pid, int deviceId, const dxrt_re
 
 int DxrtServiceV2::HandleTaskInit(pid_t pid, int deviceId, int taskId, int bound, uint64_t modelMemorySize, const TaskStaticConfig &config)
 {
-    return TaskInit(pid, deviceId, taskId, bound, modelMemorySize, config) ? 0 : -1;
+    if (TaskInit(pid, deviceId, taskId, bound, modelMemorySize, config))
+    {
+        return 0;
+    }
+    // SR-941: -ENODEV tells the client the device is out of service (retired until
+    // dxrtd restarts), so a load on every device skips it instead of failing.
+    return IsDeviceOutOfService(deviceId) ? -ENODEV : -1;
+}
+
+bool DxrtServiceV2::IsDeviceOutOfService(int deviceId)
+{
+    std::lock_guard<std::mutex> lock(_deviceMutex);
+    return deviceId >= 0 && deviceId < static_cast<int>(_devices.size()) && _devices[deviceId]->isBlocked();
 }
 
 int DxrtServiceV2::HandleTaskDeInit(pid_t pid, int deviceId, int taskId)

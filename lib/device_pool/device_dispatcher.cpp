@@ -308,6 +308,7 @@ int DeviceDispatcher::ResponseLoop(int ids)
                 DataDumpBin(_dumpFile, dump.data(), static_cast<unsigned int>(dump.size()));
                 DataDumpTxt(_dumpFile + ".txt", dump.data(), 1,
                             static_cast<unsigned int>(dump.size()) / 2, 2, true);
+#ifdef USE_SYSTEM_LEVEL_TESTING
                 _stop.store(true);
                 _isBlocked.store(true);
                 if (_onError)
@@ -315,6 +316,13 @@ int DeviceDispatcher::ResponseLoop(int ids)
                              response.status, _deviceId, nullptr);
                 DXRT_ASSERT(false, "Device error detected, terminating device thread. "
                     "valid dump size: " + std::to_string(dump_finish));
+#else
+                // Retire only this device (SR-941); dxrtd keeps serving the others.
+                // This response thread ends; the event thread keeps running.
+                RetireDevice(dxrt_server_err_t::S_ERR_DEVICE_RESPONSE_FAULT, errCode, nullptr,
+                             RetireReset::Reset, "ResponseLoop");
+                break;
+#endif
             }
             else
             {
@@ -438,14 +446,8 @@ int DeviceDispatcher::EventLoop()  // NOSONAR
             // driver/framework integration contract these are fatal and the
             // framework must stop treating the device as usable, surface the
             // fault to clients, and not keep serving on a dead device.
-            // Previously these actions were handled identically to
-            // DX_RECOVERY_DONE (only the in-progress flag was cleared and the
-            // loop continued), which left dxrtd "active" on a wedged device —
-            // e.g. after a fatal AER (malformed TLP) hangs the FW. Broadcast
-            // the fatal fault and terminate so systemd restarts; if the FW is
-            // genuinely hung the restart's bounded IDENTIFY retry fails fast
-            // and the service stays down, which is the correct "blocked"
-            // signal for operator intervention.
+            // The device is retired; dxrtd keeps serving the other devices
+            // (SR-941). No user-space reset: the driver already gave up.
             if (recovery.action == DX_RECOVERY_FW_HANG
                 || recovery.action == DX_RECOVERY_PERM_FAIL)
             {
@@ -454,11 +456,18 @@ int DeviceDispatcher::EventLoop()  // NOSONAR
                     + " reason=" + RecoveryReasonToString(recovery.reason)
                     + " fail_count=" + std::to_string(recovery.recovery_fail_count)
                     + " on device " + std::to_string(_deviceId)
-                    + ". Device is unusable; surfacing fatal fault and terminating dxrtd.");
+                    + ". Device is unusable.");
+#ifdef USE_SYSTEM_LEVEL_TESTING
                 if (_onError)
                     _onError(dxrt_server_err_t::S_ERR_DEVICE_EVENT_FAULT,
                              recovery.reason, _deviceId, nullptr);
                 std::quick_exit(EXIT_FAILURE);
+#else
+                RetireDevice(dxrt_server_err_t::S_ERR_DEVICE_EVENT_FAULT, recovery.reason, nullptr,
+                             RetireReset::None, "EventLoop");
+                loopCnt++;
+                continue;
+#endif
             }
 
             if (IsDriverOwnedRecoveryReason(recovery.reason))
@@ -480,17 +489,19 @@ int DeviceDispatcher::EventLoop()  // NOSONAR
                 {
                     LOG_DXRT_S << "Driver-owned recovery started (reason="
                         << RecoveryReasonToString(recovery.reason)
-                        << "). Broadcasting to clients and restarting dxrtd." << endl;
+                        << ") on device " << _deviceId << "." << endl;
+#ifdef USE_SYSTEM_LEVEL_TESTING
                     if (_onError)
                         _onError(dxrt_server_err_t::S_ERR_NEED_DEV_RECOVERY,
                                  recovery.reason, _deviceId, nullptr);
-                    LOG_DXRT_S << "Driver-owned recovery notification handled. "
-                        << "Terminating dxrtd for systemd restart." << endl;
-
-                    /* Terminate immediately to allow systemd to restart the service.
-                       Do not wait for the recovery to complete, as the driver will
-                       be waiting for this process to exit. */
                     std::quick_exit(EXIT_FAILURE);
+#else
+                    // The driver resets the device on its own (it does not wait for
+                    // dxrtd to exit). Retire the device without a user-space reset;
+                    // DONE does not bring it back, only a dxrtd restart does.
+                    RetireDevice(dxrt_server_err_t::S_ERR_NEED_DEV_RECOVERY, recovery.reason, nullptr,
+                                 RetireReset::None, "EventLoop");
+#endif
                 }
             }
 
@@ -507,14 +518,18 @@ int DeviceDispatcher::EventLoop()  // NOSONAR
             uint32_t err_code = eventInfo.dx_rt_err.err_code;
             LOG_DXRT_S_ERR(eventInfo.dx_rt_err);
 
+            if (_retired.load())
+            {
+                LOG_DXRT_S_ERR("[EventLoop] Device " << _deviceId << " is retired; ignoring error code="
+                    << err_code << ". Restart dxrtd to use this device again.");
+                loopCnt++;
+                continue;
+            }
+
             cout << "************************************************************************" << endl;
-            cout << " * Error occurred! Please follow the steps below to recover the device." << endl;
-            cout << " * Refer to the user guide if additional help is needed." << endl;
-            cout << endl;
-            cout << " Step 1: Reset the device using dxrt-cli" << endl;
-            cout << "         > dxrt-cli -r 0" << endl;
-            cout << " Step 2: Retry the inference using run_model" << endl;
-            cout << "         > run_model -m [model.dxnn]" << endl;
+            cout << " * Device " << _deviceId << " error (code " << err_code << ")." << endl;
+            cout << " * This device is taken out of service; other devices keep running." << endl;
+            cout << " * Restart the DXRT service (dxrtd) to use this device again." << endl;
             cout << " ** If the error persists, please contact DeepX support for assistance." << endl;
             cout << "************************************************************************" << endl;
 
@@ -529,53 +544,31 @@ int DeviceDispatcher::EventLoop()  // NOSONAR
 
             if (isRecoverable)
             {
-                // Any recoverable error (DMA abort 400-499 or FW timeout 300) during
-                // an active driver-owned kernel recovery (cpu_reset / link_flap):
-                // issuing DXRT_CMD_RECOVERY from user space would conflict with the
-                // kernel's ongoing recovery sequence. Broadcast the fault and terminate
-                // so systemd restarts the service with a clean state. In this
-                // transitional window, even other recoverable fault codes should
-                // avoid user-space recovery ioctl to prevent dual-recovery races.
-                if (driverOwnedRecoveryActive)
-                {
-                    LOG_DXRT_S_ERR("[EventLoop] Recoverable error (code="
-                        + std::to_string(err_code) + ") arrived during driver-owned recovery reason="
-                        + RecoveryReasonToString(driverOwnedRecoveryReason)
-                        + ". Broadcasting to clients and terminating.");
-                    LogDmaChannelStatus(&eventInfo.dx_rt_err, err_code);
-
-                    if (_onError)
-                        _onError(dxrt_server_err_t::S_ERR_DEVICE_EVENT_FAULT, err_code, _deviceId,
-                                 &eventInfo.dx_rt_err);
-
-                    std::quick_exit(EXIT_FAILURE);
-                }
-
                 LOG_DXRT_S_ERR("[EventLoop] Recoverable error (code="
-                    + std::to_string(err_code) + ") on device " + std::to_string(_deviceId)
-                    + "). Performing recovery.");
+                    + std::to_string(err_code) + ") on device " + std::to_string(_deviceId) + ").");
                 LogDmaChannelStatus(&eventInfo.dx_rt_err, err_code);
-                TriggerRecovery(err_code);
-                LOG_DXRT_S << "Recovery completed (EventLoop) for device " << _deviceId
-                    << ". Terminating dxrtd for systemd restart." << endl;
-
-                // Ensure all in-process runtime state is rebuilt from a fresh start
-                // (task/model setup, scheduler queues, and client-side re-init flow).
-                std::quick_exit(EXIT_FAILURE);
             }
-            else
-            {
-                if (_onError)
-                    _onError(dxrt_server_err_t::S_ERR_DEVICE_EVENT_FAULT, err_code, _deviceId,
-                             &eventInfo.dx_rt_err);
 #ifdef USE_SYSTEM_LEVEL_TESTING
-                // SLT: never self-recover; exit immediately so the fault is visible to the test
-                std::quick_exit(EXIT_FAILURE);
+            // SLT: never self-recover; exit immediately so the fault is visible to the test
+            if (_onError)
+                _onError(dxrt_server_err_t::S_ERR_DEVICE_EVENT_FAULT, err_code, _deviceId,
+                         &eventInfo.dx_rt_err);
+            std::quick_exit(EXIT_FAILURE);
 #else
-                Process(dxrt::dxrt_cmd_t::DXRT_CMD_RECOVERY, nullptr);
-                TerminateForServiceRestart();
-#endif
+            // Every device fault retires only this device (SR-941); dxrtd keeps
+            // serving the other devices. Reset the device so the next dxrtd start
+            // finds it healthy, unless the driver is already resetting it
+            // (driver-owned cpu_reset / link_flap): a user-space DXRT_CMD_RECOVERY
+            // would race the kernel's recovery sequence.
+            if (driverOwnedRecoveryActive)
+            {
+                LOG_DXRT_S_ERR("[EventLoop] Error (code=" << err_code
+                    << ") arrived during driver-owned recovery reason="
+                    << RecoveryReasonToString(driverOwnedRecoveryReason) << "; not resetting the device.");
             }
+            RetireDevice(dxrt_server_err_t::S_ERR_DEVICE_EVENT_FAULT, err_code, &eventInfo.dx_rt_err,
+                         driverOwnedRecoveryActive ? RetireReset::None : RetireReset::Reset, "EventLoop");
+#endif
         }
         else if (static_cast<dxrt::dxrt_event_t>(eventInfo.event_type)
                  == dxrt::dxrt_event_t::DXRT_EVENT_NOTIFY_THROT)
@@ -715,65 +708,39 @@ double DeviceDispatcher::GetUsage(int channel) const
     return _timer[channel].getUsage();
 }
 
-void DeviceDispatcher::TriggerRecovery(uint32_t errCode)
+void DeviceDispatcher::RetireDevice(dxrt_server_err_t err, uint32_t code,
+                                    const dx_pcie_dev_err_t* errInfo,
+                                    RetireReset reset, const char* where)
 {
-    LOG_DXRT_S << "TriggerRecovery: device=" << _deviceId << ", errCode=" << errCode << endl;
-
-    // step 1+2: Pause DMA requests via recovery adapter and wait for ACK.
-    LOG_DXRT_S_DBG << "Step 1+2: PauseForRecovery - waiting for DMA completion..." << endl;
-    if (_recoveryAdapter)
+    if (_retired.exchange(true))
     {
-        bool pauseOk = _recoveryAdapter->PauseForRecovery(errCode, _deviceId);
-        if (!pauseOk)
+        LOG_DXRT_S_ERR("[" << where << "] Device " << _deviceId
+            << " is already retired; ignoring fault code=" << code);
+        return;
+    }
+    _isBlocked.store(true);
+    LOG_DXRT_S_ERR("[" << where << "] Device " << _deviceId << ": fault code=" << code
+        << " (server_err=" << static_cast<int>(err) << "). Retiring this device; other devices"
+        << " keep running. Restart dxrtd to use this device again.");
+
+    // Refuse new work for this device before its clients hear about the fault.
+    if (_onRetired)
+        _onRetired(_deviceId);
+    // Device-scoped: only processes using this device are notified.
+    if (_onError)
+        _onError(err, code, _deviceId, errInfo);
+
+    if (reset == RetireReset::Reset)
+    {
+        // dxrtd startup requires IDENTIFY to pass on every device, so leave the
+        // device healthy for the next dxrtd start. The device stays retired here.
+        const int rc = Process(dxrt_cmd_t::DXRT_CMD_RECOVERY, nullptr);
+        if (rc != 0)
         {
-            LOG_DXRT_S_ERR("PauseForRecovery timeout/failure for device " + std::to_string(_deviceId));
-            TerminateForServiceRestart();
+            LOG_DXRT_S_ERR("[" << where << "] Device " << _deviceId
+                << ": reset after the fault failed (rc=" << rc << ").");
         }
     }
-    else if (_onRecovery)
-    {
-        // Fallback path for legacy integration (no adapter wired).
-        LOG_DXRT_S_DBG << "Step 1+2: Using legacy recovery callback" << endl;
-        _onRecovery(dxrt_server_err_t::S_ERR_DEVICE_EVENT_FAULT, errCode, _deviceId);
-    }
-
-    // step 3: call RECOVERY ioctl to trigger device recovery in kernel
-    LOG_DXRT_S_DBG << "Step 3: Calling DXRT_CMD_RECOVERY ioctl..." << endl;
-    int recovery_ret = Process(dxrt::dxrt_cmd_t::DXRT_CMD_RECOVERY, nullptr);
-    if (recovery_ret < 0)
-    {
-        LOG_DXRT_S_ERR("DXRT_CMD_RECOVERY failed for device " + std::to_string(_deviceId)
-            + " ret=" + std::to_string(recovery_ret) + ". Aborting.");
-        if (_recoveryAdapter)
-        {
-            _recoveryAdapter->OnRecoveryFailed(_deviceId);
-        }
-        TerminateForServiceRestart();
-    }
-    LOG_DXRT_S_DBG << "Step 3: DXRT_CMD_RECOVERY completed with ret=" << recovery_ret << endl;
-
-    // EventLoop for one dispatcher is single-threaded; recovery flow Process()
-    // calls here are serialized for this device.
-    dxrt_device_info_t info{};
-    int info_ret = Process(dxrt::dxrt_cmd_t::DXRT_CMD_IDENTIFY_DEVICE, &info, sizeof(info));
-    if (info_ret != 0)
-    {
-        LOG_DXRT_S_ERR("DXRT_CMD_IDENTIFY_DEVICE failed ret=" + std::to_string(info_ret)
-            + " after recovery for device " + std::to_string(_deviceId) + ". Device unusable; aborting.");
-        if (_recoveryAdapter)
-        {
-            _recoveryAdapter->OnRecoveryFailed(_deviceId);
-        }
-        TerminateForServiceRestart();
-    }
-    LOG_DXRT_S_DBG << "DXRT_CMD_IDENTIFY_DEVICE succeeded - device is READY" << endl;
-
-    // step 4: notify upper layer that recovery completed, resume normal operation
-    if (_recoveryAdapter)
-    {
-        _recoveryAdapter->ResumeAfterRecovery(_deviceId);
-    }
-    LOG_DXRT_S_DBG << "TriggerRecovery complete: device=" << _deviceId << endl;
 }
 
 

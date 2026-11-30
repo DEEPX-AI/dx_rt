@@ -95,6 +95,7 @@ class DXRT_INTERNAL_API DxrtServiceV2 : public ISchedulerListener
     int HandleDMAWrite(pid_t pid, int seqId, int deviceId, int64_t blockId, uint64_t blockOffset, uint64_t size);
     int HandleViewMemory(int deviceId, bool viewUsedMemory, uint64_t *bytes) const;
     int HandleViewAvailableDevice(uint64_t *availableMask) const;
+    bool IsDeviceOutOfService(int deviceId);
     int HandleGetUsage(int deviceId, int channel, double *usage) const;
     int HandleGetDeviceTelemetry(int deviceId, IPCDeviceTelemetryPayload *telemetry) const;
     int HandleDMAReadWithFaultInjection(pid_t pid, int deviceId, int64_t blockId, uint64_t blockOffset, uint64_t size);
