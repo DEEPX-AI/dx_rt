@@ -13,6 +13,7 @@
 #include "dxrt/driver.h"
 #include "dxrt/device_struct.h"
 #include "dxrt/dynamic_ipc_endpoint.h"
+#include "dxrt/exception/exception.h"
 
 #include "../dynamic_ipc/protocol/ipc_packet_client.hpp"
 #include "../dynamic_ipc/protocol/memory_type.hpp"
@@ -176,6 +177,16 @@ int ServiceLayerDynamicIpcTaskInit(
         config);
     LOG_DXRT_DBG << "ServiceLayerDynamicIpcTaskInit result=" << rc << std::endl;
     return rc;
+}
+
+void ThrowTaskInitFailure(int deviceId, int rc)
+{
+    if (rc == -ENODEV)
+    {
+        throw DeviceRemovedException(EXCEPTION_MESSAGE("device " + std::to_string(deviceId)
+            + " is out of service (retired after a device fault); restart dxrtd to use it again"));
+    }
+    throw ServiceIOException(EXCEPTION_MESSAGE("Dynamic IPC task init failed " + std::to_string(rc)));
 }
 
 int ServiceLayerDynamicIpcTaskDeInit(

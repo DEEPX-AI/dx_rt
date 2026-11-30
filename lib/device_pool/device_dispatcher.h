@@ -60,7 +60,9 @@ class DeviceDispatcher
  public:
     static constexpr int kResponseChannels = 3;
 
-    // Interface used by TriggerRecovery to coordinate with the upper layer.
+    // Recovery coordination interface implemented by dxrtd. The dispatcher no
+    // longer drives in-service recovery (a fault retires the device, see
+    // RetireDevice); the adapter is kept wired for the upper layer.
     // The three methods map to the phases in the DMA abort recovery document:
     //   PauseForRecovery   — Step 1+2: set recovery flag, drain in-flight DMA.
     //   ResumeAfterRecovery — Step 4: reset state, resume normal operation.
@@ -83,6 +85,9 @@ class DeviceDispatcher
     // Writes every model RMAP held for the device back to device memory
     // (FW DXRT_RECOV_RMAP). Returns the number of blocks written, or < 0.
     using RmapRestoreCallback = std::function<int(int deviceId)>;
+    // Called once when a fault retires this device. dxrtd keeps running for the
+    // other devices; only a dxrtd restart brings this device back.
+    using RetiredCallback = std::function<void(int deviceId)>;
 
     DeviceDispatcher(std::shared_ptr<DeviceCore> core,
                      std::array<UsageTimer, kResponseChannels>& timer,
@@ -101,10 +106,9 @@ class DeviceDispatcher
     void SetRecoveryCallback(RecoveryCallback cb) { _onRecovery = std::move(cb); }
     void SetThrottleCallback(ThrottleCallback cb) { _onThrottle = std::move(cb); }
     void SetRmapRestoreCallback(RmapRestoreCallback cb) { _onRmapRestore = std::move(cb); }
+    void SetRetiredCallback(RetiredCallback cb)   { _onRetired  = std::move(cb); }
 
     // Optional recovery adapter.  Must be set before StartThreads().
-    // When set, TriggerRecovery delegates step 1/2 and step 4 signals to
-    // this adapter instead of (only) calling the legacy RecoveryCallback.
     void SetRecoveryAdapter(std::shared_ptr<IRecoveryAdapter> adapter)
     {
         _recoveryAdapter = std::move(adapter);
@@ -119,6 +123,8 @@ class DeviceDispatcher
     void Join();
 
     bool IsBlocked() const { return _isBlocked.load(); }
+    // True once a fault has retired this device (see RetireDevice).
+    bool IsRetired() const { return _retired.load(); }
     int GetDeviceId() const { return _deviceId; }
 
     void OnTimerTick();
@@ -133,8 +139,15 @@ private:
     int  ResponseLoop(int channel);
     int  EventLoop();
     void LogDmaChannelStatus(const dx_pcie_dev_err_t* err, uint32_t err_code) const;
-    void TriggerRecovery(uint32_t errCode);
     void HandleFwRecoveryEvent(uint32_t action);
+
+    // A device fault retires only this device: refuse new work (RetiredCallback),
+    // tell its clients (ErrorCallback), and optionally reset the device so the
+    // next dxrtd start finds it healthy. dxrtd keeps serving the other devices.
+    // Only the first fault acts; later ones are logged and ignored.
+    enum class RetireReset { None, Reset };
+    void RetireDevice(dxrt_server_err_t err, uint32_t code, const dx_pcie_dev_err_t* errInfo,
+                      RetireReset reset, const char* where);
 
     std::shared_ptr<DeviceCore>                   _core;
     int                                           _deviceId;
@@ -146,12 +159,14 @@ private:
 
     std::atomic<bool>                             _stop{false};
     std::atomic<bool>                             _isBlocked{false};
+    std::atomic<bool>                             _retired{false};
 
     ResponseCallback _onResponse;
     ErrorCallback    _onError;
     RecoveryCallback _onRecovery;
     ThrottleCallback _onThrottle;
     RmapRestoreCallback _onRmapRestore;
+    RetiredCallback  _onRetired;
 
     std::shared_ptr<IRecoveryAdapter>             _recoveryAdapter;
 

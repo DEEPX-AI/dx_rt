@@ -102,6 +102,12 @@ void NoServiceLayer::RegisterDeviceCore(DeviceCore* core)
     if (_shmWriter && _shmWriter->IsInitialized()) {
         _shmWriter->SetDeviceActive(id, true);
         _shmWriter->UpdateDeviceMemory(id, info.mem_size, 0, info.mem_size);
+        // Readers decode the status with the device spec (LPDDR4 vs LPDDR5, channel count).
+        _shmWriter->UpdateDeviceSpec(id, info, core->devInfo());
+        // The monitor thread only refreshes devices that have run an inference.
+        // Publish the status once here so that readers do not see an all-zero
+        // status (LPDDR 0x0 reads as a temperature limit) before the first one.
+        _shmWriter->UpdateDeviceFullStatus(id, core->Status());
     }
 }
 
@@ -313,18 +319,12 @@ void NoServiceLayer::UsageMonitorThread()
                     );
                 }
 
-                // Update core stats (voltage, clock, temperature)
+                // Update the device status as reported by the FW: voltage, clock,
+                // temperature and the LPDDR fields (ddr_status, SBE/DBE counts)
                 if (_ptr.find(device_id) != _ptr.end())
                 {
                     auto device_core = _ptr[device_id];
-                    auto status = device_core->Status();
-
-                    // Convert C-arrays to std::array (use first 3 elements)
-                    std::array<uint32_t, 3> voltage_arr = {status.voltage[0], status.voltage[1], status.voltage[2]};
-                    std::array<uint32_t, 3> clock_arr = {status.clock[0], status.clock[1], status.clock[2]};
-                    std::array<uint32_t, 3> temp_arr = {status.temperature[0], status.temperature[1], status.temperature[2]};
-
-                    _shmWriter->UpdateDeviceCoreStats(device_id, voltage_arr, clock_arr, temp_arr);
+                    _shmWriter->UpdateDeviceFullStatus(device_id, device_core->Status());
                 }
             }
         }

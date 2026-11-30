@@ -248,7 +248,7 @@ void PrintInfResult(const std::string& inputFile, const std::string& outputFile,
     const std::string desc_npu_latency = "NPU Processing Time";
     const std::string desc_host_latency = "CPU Processing Time";
     const std::string desc_core_latency = "Core latency per request excluding buffer pool and queue wait times";
-    const std::string desc_queue_wait = "Time spent waiting in NPU/CPU task queues; included in E2E Response Time";
+    const std::string desc_queue_wait = "Time spent waiting in NPU/CPU task queues; excluded from Latency";
     const std::string desc_fps = "Overall user-observed inference throughput (inputs/second), reflecting perceived speed";
 
     const int description_parenthesis_start_column = 45;
@@ -1163,7 +1163,7 @@ int main(int argc, char *argv[])
         //("o, output", "Output data file", cxxopts::value<string>(outputFile)->default_value("output.bin"))
         ("b, benchmark", "Perform a benchmark test at a fixed --buffer-count (default mode if --single, --fps > 0, or --max-throughput is not specified)", cxxopts::value<bool>(benchmark)->default_value("false"))
         ("s, single", "Perform a single run test (sequential synchronous inference, one request at a time); honors --loops/--time and reports averages", cxxopts::value<bool>(single)->default_value("false"))
-        ("v, verbose", "Shows NPU Processing Time, Queue Wait Time, E2E Response Time, and Latency", cxxopts::value<bool>(verbose)->default_value("false"))
+        ("v, verbose", "Shows Queue Wait Time and Latency (NPU Latency and Host Latency)", cxxopts::value<bool>(verbose)->default_value("false"))
         ("n, npu",
             "NPU bounding\n"
             "  0: NPU_ALL\n  1: NPU_0\n  2: NPU_1\n  3: NPU_2\n"

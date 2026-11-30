@@ -146,7 +146,12 @@ class DXRT_API ServiceDevice  // NOSONAR:S1820
     void SetRmapRestoreCallback(const DeviceDispatcher::RmapRestoreCallback& f);
 
     static std::vector<shared_ptr<ServiceDevice>> CheckServiceDevices(uint32_t subCmd = 0);
-    bool isBlocked () const {return _isBlocked;}
+    // A retired device stays blocked even if the Windows removal paths unblock it.
+    bool isBlocked () const {return _isBlocked || _retired;}
+    // A fault retired this device (SR-941). dxrtd keeps serving the other
+    // devices; only a dxrtd restart clears it. Set by the dispatcher.
+    void markRetired() { _retired = true; }
+    bool isRetired() const { return _retired; }
 #ifdef _WIN32
     void block() { _isBlocked = true; }
     void unblock() { _isBlocked = false; }
@@ -208,6 +213,8 @@ class DXRT_API ServiceDevice  // NOSONAR:S1820
     std::atomic<bool> _removing{false};
 #endif
     std::atomic<bool> _isBlocked{false};
+    // Kept in ServiceDevice, not the dispatcher: Identify() recreates the dispatcher.
+    std::atomic<bool> _retired{false};
     std::array<UsageTimer, 3> _timer;
 
     struct DMAItem

@@ -35,6 +35,9 @@ class SharedMemoryWritingThread
         std::array<uint32_t, 3>* voltage,
         std::array<uint32_t, 3>* clock,
         std::array<uint32_t, 3>* temperature)>;
+    // Whole device status as reported by the FW (GET_STATUS), including the
+    // LPDDR fields. When set, it is published instead of the core stats.
+    using StatusProvider = std::function<bool(dxrt_device_status_t* status)>;
 
     SharedMemoryWritingThread() = default;
     ~SharedMemoryWritingThread() = default;
@@ -44,7 +47,8 @@ class SharedMemoryWritingThread
         DeviceDispatcher* dispatcher,
         UtilizationProvider utilizationProvider,
         CoreStatsProvider coreStatsProvider,
-        MemoryStatsProvider memoryProvider = MemoryStatsProvider{});
+        MemoryStatsProvider memoryProvider = MemoryStatsProvider{},
+        StatusProvider statusProvider = StatusProvider{});
     bool Start();
     void Stop();
 
@@ -56,6 +60,7 @@ class SharedMemoryWritingThread
         UtilizationProvider utilizationProvider;
         CoreStatsProvider coreStatsProvider;
         MemoryStatsProvider memoryProvider;
+        StatusProvider statusProvider;
     };
 
     void threadFunc();

@@ -389,7 +389,7 @@ void ServiceLayer::SignalTaskInitLocked(int deviceId, int taskId, npu_bound_op b
         config);
     if (rc != 0)
     {
-        throw dxrt::ServiceIOException(EXCEPTION_MESSAGE("Dynamic IPC task init failed " + std::to_string(rc)));
+        ThrowTaskInitFailure(deviceId, rc);
     }
 }
 

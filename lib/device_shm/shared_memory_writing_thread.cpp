@@ -55,6 +55,14 @@ void SharedMemoryWritingThread::RegisterDevice(DeviceDispatcher* deviceCore)
         },
         [deviceCore](uint64_t* total, uint64_t* used, uint64_t* free) -> bool {
             return deviceCore->GetMemoryStats(total, used, free);
+        },
+        [deviceCore](dxrt_device_status_t* status) -> bool {
+            if (status == nullptr)
+            {
+                return false;
+            }
+            *status = deviceCore->GetStatus();
+            return true;
         });
 }
 
@@ -63,7 +71,8 @@ void SharedMemoryWritingThread::RegisterDeviceCallbacks(
     DeviceDispatcher* dispatcher,
     UtilizationProvider utilizationProvider,
     CoreStatsProvider coreStatsProvider,
-    MemoryStatsProvider memoryProvider)
+    MemoryStatsProvider memoryProvider,
+    StatusProvider statusProvider)
 {
     if (!utilizationProvider || !coreStatsProvider)
     {
@@ -76,7 +85,8 @@ void SharedMemoryWritingThread::RegisterDeviceCallbacks(
         dispatcher,
         std::move(utilizationProvider),
         std::move(coreStatsProvider),
-        std::move(memoryProvider)});
+        std::move(memoryProvider),
+        std::move(statusProvider)});
 }
 
 bool SharedMemoryWritingThread::Start()
@@ -177,13 +187,26 @@ void SharedMemoryWritingThread::threadFunc()
                     }
                 }
 
-                // Update core stats (voltage, clock, temperature)
-                std::array<uint32_t, 3> voltage_arr = {0, 0, 0};
-                std::array<uint32_t, 3> clock_arr = {0, 0, 0};
-                std::array<uint32_t, 3> temp_arr = {0, 0, 0};
-                if (entry.coreStatsProvider(&voltage_arr, &clock_arr, &temp_arr))
+                // Publish the device status. With a status provider the whole FW
+                // status goes out, so the LPDDR fields (ddr_status, SBE/DBE counts)
+                // reach the readers too; otherwise only voltage, clock, temperature.
+                if (entry.statusProvider)
                 {
-                    _shmWriter.UpdateDeviceCoreStats(device_id, voltage_arr, clock_arr, temp_arr);
+                    dxrt_device_status_t status = {};
+                    if (entry.statusProvider(&status))
+                    {
+                        _shmWriter.UpdateDeviceFullStatus(device_id, status);
+                    }
+                }
+                else
+                {
+                    std::array<uint32_t, 3> voltage_arr = {0, 0, 0};
+                    std::array<uint32_t, 3> clock_arr = {0, 0, 0};
+                    std::array<uint32_t, 3> temp_arr = {0, 0, 0};
+                    if (entry.coreStatsProvider(&voltage_arr, &clock_arr, &temp_arr))
+                    {
+                        _shmWriter.UpdateDeviceCoreStats(device_id, voltage_arr, clock_arr, temp_arr);
+                    }
                 }
             }
         }

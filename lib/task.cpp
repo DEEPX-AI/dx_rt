@@ -138,6 +138,7 @@ Task::Task(const std::string& name_, const rmapinfo& rmapInfo_, int bufferCount_
         SetOutputBuffer(device_id_count * _taskData.get_buffer_count());
         LOG_DXRT_DBG << "NPU Task: checked devices" << endl;
         std::vector<int> initializedDevices;
+        bool skippedOutOfService = false;
         for (auto deviceId : _device_ids)
         {
             auto devicePtr = DevicePool::GetInstance().GetDeviceTaskLayer(deviceId);
@@ -156,6 +157,26 @@ Task::Task(const std::string& name_, const rmapinfo& rmapInfo_, int bufferCount_
 
                 InitializeTaskWithService(deviceId);
                 initializedDevices.push_back(deviceId);
+            }
+            catch (const DeviceRemovedException& e)
+            {
+                // SR-941: dxrtd retired this device after a fault. Skip it and keep
+                // the devices already initialized; this process stops routing to it.
+                LOG_DXRT_WARN("Task " << name() << ": skipping device " << deviceId << ": " << e.what());
+                if (currentDeviceRegistered)
+                {
+                    try
+                    {
+                        devicePtr->Release(getData());
+                    }
+                    catch (...)
+                    {
+                        LOG_DXRT_ERR("Failed to release task resources on out-of-service device "
+                            + std::to_string(deviceId));
+                    }
+                }
+                devicePtr->block();
+                skippedOutOfService = true;
             }
             catch (...)
             {
@@ -223,6 +244,11 @@ Task::Task(const std::string& name_, const rmapinfo& rmapInfo_, int bufferCount_
                 }
                 throw;
             }
+        }
+        if (skippedOutOfService && initializedDevices.empty())
+        {
+            throw DeviceRemovedException(EXCEPTION_MESSAGE("task " + name()
+                + ": no usable device; the requested device(s) are out of service, restart dxrtd to use them again"));
         }
         LOG_DXRT_DBG << "NPU Task created" << endl;
     }

@@ -69,6 +69,12 @@ int ServiceLayerDynamicIpcTaskInit(
     uint64_t modelMemorySize,
     const TaskStaticConfig &config);
 
+// Throws for a failed TaskInit reply. -ENODEV means dxrtd took the device out of
+// service (retired after a fault until dxrtd restarts, or removed):
+// DeviceRemovedException, so a load on every device can skip it. Anything else:
+// ServiceIOException.
+[[noreturn]] void ThrowTaskInitFailure(int deviceId, int rc);
+
 int ServiceLayerDynamicIpcTaskDeInit(
     ServiceLayerDynamicIpcClient *client,
     int deviceId,
